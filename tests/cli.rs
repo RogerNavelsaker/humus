@@ -367,8 +367,8 @@ fn capabilities_includes_nested_todo_and_scratch_subcommands() {
     assert!(cap.status.success());
     let v = parse_json(&cap);
     let cmds = v["data"]["commands"].as_array().unwrap();
-    let todo = cmds.iter().find(|c| c["name"] == "todo");
+    let todo = cmds.iter().find(|c| c["name"] == "todo add");
     assert!(todo.is_some());
-    let scratch = cmds.iter().find(|c| c["name"] == "scratch");
+    let scratch = cmds.iter().find(|c| c["name"] == "scratch new");
     assert!(scratch.is_some());
 }
