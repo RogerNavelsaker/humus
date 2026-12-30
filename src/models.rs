@@ -103,10 +103,12 @@ pub fn now_utc_rfc3339() -> String {
 }
 
 pub fn next_id(prefix: &str) -> String {
-    let ms = SystemTime::now()
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+        .unwrap_or_default();
+    let ms = dur.as_millis();
+    let ns = dur.subsec_nanos();
+    let pid = std::process::id();
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{ms}-{seq}")
+    format!("{prefix}-{ms}-{pid}-{ns:09}-{seq}")
 }
