@@ -1,10 +1,15 @@
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use humus::cli::Cli;
 use humus::commands::run;
 use rhizome::output::{Envelope, OutputMode};
 
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cmd = Cli::command()
+        .mut_arg("robot", |a| a.global(true))
+        .mut_arg("format", |a| a.global(true))
+        .mut_arg("quiet", |a| a.global(true));
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let output = cli.output.clone();
 
     match run(cli.command, &output) {

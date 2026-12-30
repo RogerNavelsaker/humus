@@ -206,9 +206,20 @@ fn capabilities_outputs_schema() {
     let store = tmp.path().join("store");
     let state = tmp.path().join("state");
 
-    let cap = run_humus(&store, &state, &["--format", "json", "capabilities"]);
-    assert!(cap.status.success());
-    let v = parse_json(&cap);
-    assert_eq!(v["ok"], true);
-    assert_eq!(v["data"]["tool"], "humus");
+    for args in [
+        &["--format", "json", "capabilities"][..],
+        &["capabilities", "--format", "json"][..],
+    ] {
+        let cap = run_humus(&store, &state, args);
+        assert!(cap.status.success());
+        let v = parse_json(&cap);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["tool"], "humus");
+        assert!(v["data"]["commands"].is_array());
+    }
+
+    let table = run_humus(&store, &state, &["capabilities", "--format", "table"]);
+    assert!(table.status.success());
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert!(stdout.contains("humus"));
 }
