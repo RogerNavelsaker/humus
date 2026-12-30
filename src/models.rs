@@ -57,7 +57,13 @@ pub struct NoteFrontmatter {
     pub evidence: Vec<String>,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub hypothesis_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authored_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

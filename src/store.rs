@@ -2,8 +2,7 @@ use anyhow::{Context, Result};
 use rhizome::lock::{FileLock, LockMode};
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -52,7 +51,23 @@ impl StorePaths {
     }
 
     pub fn scratchpad_dir(&self) -> PathBuf {
-        self.store_root.join("state/scratchpad")
+        self.state_root.join("scratchpad")
+    }
+
+    pub fn jobs_dir(&self) -> PathBuf {
+        self.state_root.join("jobs")
+    }
+
+    pub fn overflow_dir(&self) -> PathBuf {
+        self.state_root.join("overflow")
+    }
+
+    pub fn evidence_dir(&self) -> PathBuf {
+        self.state_root.join("evidence")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.state_root.join("logs")
     }
 
     pub fn knowledge_dir(&self) -> PathBuf {
@@ -67,31 +82,24 @@ impl StorePaths {
     where
         F: FnOnce() -> Result<R>,
     {
+        self.with_todos_lock_mode(LockMode::Exclusive, f)
+    }
+
+    pub fn with_todos_lock_shared<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce() -> Result<R>,
+    {
+        self.with_todos_lock_mode(LockMode::Shared, f)
+    }
+
+    fn with_todos_lock_mode<F, R>(&self, mode: LockMode, f: F) -> Result<R>
+    where
+        F: FnOnce() -> Result<R>,
+    {
         fs::create_dir_all(self.locks_dir())?;
         let lock_path = self.locks_dir().join("todos.lock");
-        let _lock = FileLock::acquire(&lock_path, LockMode::Exclusive, Duration::from_secs(5))
+        let _lock = FileLock::acquire(&lock_path, mode, Duration::from_secs(5))
             .context("failed to acquire todos lock")?;
         f()
     }
-}
-
-pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("target path has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = parent.join(format!(".humus-tmp-{}-{nanos}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, path)?;
-    Ok(())
 }
