@@ -1,7 +1,7 @@
 use clap::{CommandFactory, FromArgMatches};
 use humus::cli::Cli;
 use humus::commands::run;
-use rhizome::output::{Envelope, OutputMode};
+use rhizome::output::{ErrorCode, ExitCode, emit_failure};
 
 fn main() -> std::process::ExitCode {
     let cmd = Cli::command()
@@ -15,21 +15,15 @@ fn main() -> std::process::ExitCode {
     match run(cli.command, &output) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            let mode = output.resolve();
-            match mode {
-                OutputMode::Table => {
-                    if !output.quiet {
-                        eprintln!("error: {}", err.message);
-                    }
-                }
-                OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
-                    let env: Envelope<()> = Envelope::failure(err.err_name, &err.message);
-                    if let Ok(s) = env.serialize(mode) {
-                        eprintln!("{s}");
-                    } else {
-                        eprintln!("error: {}", err.message);
-                    }
-                }
+            let err_code = match err.code {
+                ExitCode::Usage => ErrorCode::Usage,
+                ExitCode::NotFound => ErrorCode::NotFound,
+                ExitCode::Conflict => ErrorCode::Conflict,
+                ExitCode::General => ErrorCode::General,
+                _ => ErrorCode::CommandFailed,
+            };
+            if emit_failure(output.resolve(), err_code, &err.message, output.quiet).is_err() {
+                eprintln!("error: {}", err.message);
             }
             err.code.into()
         }

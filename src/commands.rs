@@ -2,16 +2,19 @@ use crate::cli::{Cli, Command, ScratchAction, TodoAction};
 use crate::models::{
     Confidence, GlobalTodo, NoteFrontmatter, SearchHit, TodoStatus, next_id, now_utc_rfc3339,
 };
-use crate::store::{StorePaths, atomic_write};
+use crate::store::StorePaths;
 use clap::CommandFactory;
 use rhizome::capabilities::{format_capabilities, from_clap};
 use rhizome::completions::generate_completions;
+use rhizome::jsonl::{atomic_write, read_jsonl_lenient};
+use rhizome::lock::{FileLock, LockMode};
 use rhizome::output::{Envelope, ExitCode, OutputArgs, OutputMode};
 use rhizome::ui;
 use serde::Serialize;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct AppError {
@@ -62,6 +65,12 @@ impl From<anyhow::Error> for AppError {
 
 impl From<io::Error> for AppError {
     fn from(err: io::Error) -> Self {
+        Self::general(err.to_string())
+    }
+}
+
+impl From<rhizome::jsonl::StoreError> for AppError {
+    fn from(err: rhizome::jsonl::StoreError) -> Self {
         Self::general(err.to_string())
     }
 }
@@ -144,6 +153,7 @@ pub fn run(command: Command, output: &OutputArgs) -> Result<(), AppError> {
         Command::Validate => cmd_validate(&paths, output),
         Command::Audit => cmd_audit(&paths, output),
         Command::Doctor => cmd_doctor(&paths, output),
+        Command::Status => cmd_status(&paths, output),
         Command::Capabilities | Command::Completions { .. } => unreachable!(),
     }
 }
@@ -158,16 +168,18 @@ struct InitResult {
 fn cmd_init(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
     let dirs = [
         paths.store_root.clone(),
+        paths.state_root.clone(),
         paths.locks_dir(),
+        paths.scratchpad_dir(),
+        paths.jobs_dir(),
+        paths.overflow_dir(),
+        paths.evidence_dir(),
+        paths.logs_dir(),
+        paths.store_root.join("state"),
         paths.store_root.join("knowledge/distilled"),
         paths.store_root.join("knowledge/wiki"),
         paths.store_root.join("knowledge/episodes"),
         paths.store_root.join("knowledge/evidence"),
-        paths.store_root.join("state/scratchpad"),
-        paths.store_root.join("state/jobs"),
-        paths.store_root.join("state/overflow"),
-        paths.store_root.join("state/evidence"),
-        paths.store_root.join("state/logs"),
     ];
     for dir in &dirs {
         fs::create_dir_all(dir)?;
@@ -208,30 +220,25 @@ state/logs/
         state_root: paths.state_root.display().to_string(),
         initialized: true,
     };
-    let table = format!(
-        "Initialized humus store at {}\nState root: {}",
-        res.store_root, res.state_root
-    );
+    let rows = vec![
+        vec!["store_root".to_owned(), res.store_root.clone()],
+        vec!["state_root".to_owned(), res.state_root.clone()],
+        vec!["initialized".to_owned(), res.initialized.to_string()],
+    ];
+    let table = ui::table(&["KEY", "VALUE"], &rows);
     render_success(&res, Some(table), output)
 }
 
-fn read_todos(path: &Path) -> Result<Vec<GlobalTodo>, AppError> {
+fn read_todos_lenient(path: &Path) -> Result<(Vec<GlobalTodo>, Vec<String>), AppError> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let raw = fs::read_to_string(path)?;
-    let mut todos = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let todo: GlobalTodo = serde_json::from_str(trimmed).map_err(|e| {
-            AppError::general(format!("invalid todo at line {}: {}", idx + 1, e))
-        })?;
-        todos.push(todo);
-    }
-    Ok(todos)
+    let (todos, errors) = read_jsonl_lenient::<GlobalTodo>(path)?;
+    let err_msgs = errors
+        .into_iter()
+        .map(|(line, err)| format!("line {line}: {err}"))
+        .collect();
+    Ok((todos, err_msgs))
 }
 
 fn write_todos(path: &Path, todos: &[GlobalTodo]) -> Result<(), AppError> {
@@ -252,7 +259,7 @@ fn cmd_todo(paths: &StorePaths, action: TodoAction, output: &OutputArgs) -> Resu
                 return Err(AppError::usage("todo text cannot be empty"));
             }
             let todo = paths.with_todos_lock(|| {
-                let mut todos = read_todos(&paths.todos_path())
+                let (mut todos, _) = read_todos_lenient(&paths.todos_path())
                     .map_err(|e| anyhow::anyhow!(e.message))?;
                 let now = now_utc_rfc3339();
                 let todo = GlobalTodo {
@@ -272,7 +279,9 @@ fn cmd_todo(paths: &StorePaths, action: TodoAction, output: &OutputArgs) -> Resu
             render_success(&todo, Some(table), output)
         }
         TodoAction::List { all, scope } => {
-            let todos = read_todos(&paths.todos_path())?;
+            let (todos, _) = paths.with_todos_lock_shared(|| {
+                read_todos_lenient(&paths.todos_path()).map_err(|e| anyhow::anyhow!(e.message))
+            })?;
             let filtered: Vec<GlobalTodo> = todos
                 .into_iter()
                 .filter(|t| all || t.status == TodoStatus::Open)
@@ -309,8 +318,8 @@ fn update_todo_status(
 ) -> Result<(), AppError> {
     let mut not_found = false;
     let updated = paths.with_todos_lock(|| {
-        let mut todos =
-            read_todos(&paths.todos_path()).map_err(|e| anyhow::anyhow!(e.message))?;
+        let (mut todos, _) =
+            read_todos_lenient(&paths.todos_path()).map_err(|e| anyhow::anyhow!(e.message))?;
         let now = now_utc_rfc3339();
         let Some(todo) = todos.iter_mut().find(|t| t.id == id) else {
             not_found = true;
@@ -497,6 +506,48 @@ fn cmd_promote(
         Confidence::Verified
     };
     let created_at = now_utc_rfc3339();
+    let authored_by = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "humus".to_owned());
+    let verified_by = if as_hypothesis {
+        None
+    } else {
+        Some(authored_by.clone())
+    };
+    let content_sha = fnv1a_64_hex(body.as_bytes());
+
+    let mut rewritten_evidence = Vec::with_capacity(evidence.len());
+    for ev in evidence {
+        if let Some(raw_path) = ev.strip_prefix("file:") {
+            let src = PathBuf::from(raw_path);
+            if !src.is_file() {
+                return Err(AppError::not_found(format!(
+                    "evidence file not found: {}",
+                    src.display()
+                )));
+            }
+            let file_name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "excerpt.txt".to_owned());
+            let raw_bytes = fs::read(&src)?;
+            let excerpt = if raw_bytes.len() > 65_536 {
+                &raw_bytes[..65_536]
+            } else {
+                &raw_bytes[..]
+            };
+            let dest_ev = paths
+                .knowledge_dir()
+                .join("evidence")
+                .join(&id)
+                .join(&file_name);
+            atomic_write(&dest_ev, excerpt)?;
+            rewritten_evidence.push(format!("store:evidence/{id}/{file_name}"));
+        } else {
+            rewritten_evidence.push(ev);
+        }
+    }
 
     let mut fm = String::new();
     fm.push_str("---\n");
@@ -504,13 +555,18 @@ fn cmd_promote(
     fm.push_str(&format!("title: {}\n", quote_yaml(&note_title)));
     fm.push_str(&format!("confidence: {confidence}\n"));
     fm.push_str("evidence:\n");
-    for ev in &evidence {
+    for ev in &rewritten_evidence {
         fm.push_str(&format!("  - {}\n", quote_yaml(ev)));
     }
     fm.push_str(&format!("created_at: {created_at}\n"));
     if let Some(r) = &reason {
-        fm.push_str(&format!("reason: {}\n", quote_yaml(r)));
+        fm.push_str(&format!("hypothesis_reason: {}\n", quote_yaml(r)));
     }
+    fm.push_str(&format!("authored_by: {}\n", quote_yaml(&authored_by)));
+    if let Some(vb) = &verified_by {
+        fm.push_str(&format!("verified_by: {}\n", quote_yaml(vb)));
+    }
+    fm.push_str(&format!("content_sha: {}\n", quote_yaml(&content_sha)));
     fm.push_str("---\n\n");
     fm.push_str(&body);
 
@@ -528,11 +584,20 @@ fn cmd_promote(
         id: id.clone(),
         title: note_title,
         confidence,
-        evidence,
+        evidence: rewritten_evidence,
         path: dest.display().to_string(),
     };
     let table = format!("Promoted {} ({}) -> {}", res.id, res.confidence, res.path);
     render_success(&res, Some(table), output)
+}
+
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn quote_yaml(s: &str) -> String {
@@ -563,7 +628,10 @@ fn parse_frontmatter(content: &str) -> Result<(NoteFrontmatter, String), String>
     let mut confidence = None;
     let mut evidence = Vec::new();
     let mut created_at = None;
-    let mut reason = None;
+    let mut hypothesis_reason = None;
+    let mut authored_by = None;
+    let mut verified_by = None;
+    let mut content_sha = None;
     let mut in_evidence = false;
 
     for line in yaml.lines() {
@@ -599,7 +667,10 @@ fn parse_frontmatter(content: &str) -> Result<(NoteFrontmatter, String), String>
                 }
             }
             "created_at" => created_at = Some(unquote_yaml(val)),
-            "reason" => reason = Some(unquote_yaml(val)),
+            "hypothesis_reason" | "reason" => hypothesis_reason = Some(unquote_yaml(val)),
+            "authored_by" => authored_by = Some(unquote_yaml(val)),
+            "verified_by" => verified_by = Some(unquote_yaml(val)),
+            "content_sha" => content_sha = Some(unquote_yaml(val)),
             _ => {}
         }
     }
@@ -613,7 +684,10 @@ fn parse_frontmatter(content: &str) -> Result<(NoteFrontmatter, String), String>
             evidence,
             created_at: created_at
                 .ok_or_else(|| "missing frontmatter field: created_at".to_owned())?,
-            reason,
+            hypothesis_reason,
+            authored_by,
+            verified_by,
+            content_sha,
         },
         body.trim_start_matches('\n').to_owned(),
     ))
@@ -808,8 +882,11 @@ fn cmd_validate(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError>
         }
     }
 
-    let todos_checked = match read_todos(&paths.todos_path()) {
-        Ok(todos) => todos.len(),
+    let todos_checked = match read_todos_lenient(&paths.todos_path()) {
+        Ok((todos, bad_lines)) => {
+            errors.extend(bad_lines);
+            todos.len()
+        }
         Err(e) => {
             errors.push(e.message);
             0
@@ -836,10 +913,13 @@ fn cmd_validate(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError>
         sync_conflicts: conflict_strs,
         errors,
     };
-    let table = format!(
-        "Valid: {} notes, {} todos, 0 sync conflicts",
-        res.notes_checked, res.todos_checked
-    );
+    let rows = vec![
+        vec!["valid".to_owned(), res.valid.to_string()],
+        vec!["notes_checked".to_owned(), res.notes_checked.to_string()],
+        vec!["todos_checked".to_owned(), res.todos_checked.to_string()],
+        vec!["sync_conflicts".to_owned(), "0".to_owned()],
+    ];
+    let table = ui::table(&["CHECK", "VALUE"], &rows);
     render_success(&res, Some(table), output)
 }
 
@@ -891,14 +971,23 @@ fn cmd_audit(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
         hypothesis_count,
         verified_count,
     };
-    let table = format!(
-        "Audit: {} verified, {} hypotheses, {} missing evidence, {} unreadable, {} sync conflicts",
-        res.verified_count,
-        res.hypothesis_count,
-        res.missing_evidence.len(),
-        res.unreadable_notes.len(),
-        res.sync_conflicts.len()
-    );
+    let rows = vec![
+        vec!["verified".to_owned(), res.verified_count.to_string()],
+        vec!["hypotheses".to_owned(), res.hypothesis_count.to_string()],
+        vec![
+            "missing_evidence".to_owned(),
+            res.missing_evidence.len().to_string(),
+        ],
+        vec![
+            "unreadable_notes".to_owned(),
+            res.unreadable_notes.len().to_string(),
+        ],
+        vec![
+            "sync_conflicts".to_owned(),
+            res.sync_conflicts.len().to_string(),
+        ],
+    ];
+    let table = ui::table(&["METRIC", "COUNT"], &rows);
     render_success(&res, Some(table), output)
 }
 
@@ -908,20 +997,24 @@ struct DoctorResult {
     store_root: String,
     state_root: String,
     missing: Vec<String>,
+    issues: Vec<String>,
 }
 
 fn cmd_doctor(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
     let required_dirs = [
         paths.store_root.clone(),
+        paths.state_root.clone(),
         paths.locks_dir(),
         paths.knowledge_dir(),
         paths.distilled_dir(),
         paths.scratchpad_dir(),
+        paths.jobs_dir(),
+        paths.overflow_dir(),
+        paths.evidence_dir(),
+        paths.logs_dir(),
     ];
-    let required_files = [
-        paths.store_root.join("humus.toml"),
-        paths.store_root.join(".stignore"),
-    ];
+    let stignore_path = paths.store_root.join(".stignore");
+    let required_files = [paths.store_root.join("humus.toml"), stignore_path.clone()];
 
     let mut missing = Vec::new();
     for dir in &required_dirs {
@@ -935,21 +1028,270 @@ fn cmd_doctor(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
         }
     }
 
-    let healthy = missing.is_empty();
+    let mut issues = Vec::new();
+    if stignore_path.is_file() {
+        let stignore = fs::read_to_string(&stignore_path).unwrap_or_default();
+        if stignore.trim().is_empty() {
+            issues.push(".stignore is empty".to_owned());
+        }
+    }
+
+    if paths.locks_dir().is_dir() {
+        let probe_path = paths.locks_dir().join("doctor.probe");
+        if let Err(e) = FileLock::acquire(&probe_path, LockMode::Exclusive, Duration::from_millis(0))
+        {
+            issues.push(format!("lock probe failed: {e}"));
+        }
+    }
+
+    if let Ok((_, bad_lines)) = read_todos_lenient(&paths.todos_path()) {
+        for err in bad_lines {
+            issues.push(format!("todos.jsonl: {err}"));
+        }
+    }
+
+    let healthy = missing.is_empty() && issues.is_empty();
     let res = DoctorResult {
         healthy,
         store_root: paths.store_root.display().to_string(),
         state_root: paths.state_root.display().to_string(),
         missing: missing.clone(),
+        issues: issues.clone(),
     };
 
     if !healthy {
-        return Err(AppError::general(format!(
-            "doctor found missing paths: {}",
-            missing.join(", ")
-        )));
+        let mut msgs = Vec::new();
+        if !missing.is_empty() {
+            msgs.push(format!("missing paths: {}", missing.join(", ")));
+        }
+        if !issues.is_empty() {
+            msgs.push(format!("issues: {}", issues.join("; ")));
+        }
+        return Err(AppError::general(format!("doctor failed: {}", msgs.join("; "))));
     }
 
-    let table = format!("Doctor OK: {}", res.store_root);
+    let rows = vec![
+        vec!["healthy".to_owned(), res.healthy.to_string()],
+        vec!["store_root".to_owned(), res.store_root.clone()],
+        vec!["state_root".to_owned(), res.state_root.clone()],
+        vec!["lock_probe".to_owned(), "ok".to_owned()],
+    ];
+    let table = ui::table(&["CHECK", "STATUS"], &rows);
     render_success(&res, Some(table), output)
+}
+
+#[derive(Serialize)]
+struct StatusResult {
+    store_root: String,
+    state_root: String,
+    initialized: bool,
+    todos_open: usize,
+    todos_total: usize,
+    scratchpads: usize,
+    notes_verified: usize,
+    notes_hypothesis: usize,
+    sync_conflicts: usize,
+}
+
+fn cmd_status(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
+    let initialized = paths.store_root.join("humus.toml").is_file();
+    let (todos, _) = read_todos_lenient(&paths.todos_path())?;
+    let todos_total = todos.len();
+    let todos_open = todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Open)
+        .count();
+
+    let mut scratchpads = 0usize;
+    if paths.scratchpad_dir().is_dir() {
+        for entry in fs::read_dir(paths.scratchpad_dir())? {
+            let path = entry?.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                scratchpads += 1;
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_md_files(&paths.knowledge_dir(), &mut files)?;
+    let mut notes_verified = 0usize;
+    let mut notes_hypothesis = 0usize;
+    for path in files {
+        if let Ok(content) = fs::read_to_string(&path)
+            && let Ok((fm, _)) = parse_frontmatter(&content)
+        {
+            match fm.confidence {
+                Confidence::Verified => notes_verified += 1,
+                Confidence::Hypothesis => notes_hypothesis += 1,
+            }
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    collect_sync_conflicts(&paths.store_root, &mut conflicts)?;
+
+    let res = StatusResult {
+        store_root: paths.store_root.display().to_string(),
+        state_root: paths.state_root.display().to_string(),
+        initialized,
+        todos_open,
+        todos_total,
+        scratchpads,
+        notes_verified,
+        notes_hypothesis,
+        sync_conflicts: conflicts.len(),
+    };
+    let rows = vec![
+        vec!["store_root".to_owned(), res.store_root.clone()],
+        vec!["state_root".to_owned(), res.state_root.clone()],
+        vec!["initialized".to_owned(), res.initialized.to_string()],
+        vec![
+            "todos".to_owned(),
+            format!("{} open / {} total", res.todos_open, res.todos_total),
+        ],
+        vec!["scratchpads".to_owned(), res.scratchpads.to_string()],
+        vec!["notes_verified".to_owned(), res.notes_verified.to_string()],
+        vec![
+            "notes_hypothesis".to_owned(),
+            res.notes_hypothesis.to_string(),
+        ],
+        vec!["sync_conflicts".to_owned(), res.sync_conflicts.to_string()],
+    ];
+    let table = ui::table(&["FIELD", "VALUE"], &rows);
+    render_success(&res, Some(table), output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhizome::output::OutputArgs;
+    use tempfile::TempDir;
+
+    fn test_paths() -> (TempDir, TempDir, StorePaths) {
+        let store_dir = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let paths = StorePaths {
+            store_root: store_dir.path().to_path_buf(),
+            state_root: state_dir.path().to_path_buf(),
+        };
+        (store_dir, state_dir, paths)
+    }
+
+    #[test]
+    fn xdg_state_home_split_places_host_local_dirs_in_state_root() {
+        let (_store_dir, _state_dir, paths) = test_paths();
+        let out = OutputArgs::default();
+        cmd_init(&paths, &out).unwrap();
+
+        assert!(paths.scratchpad_dir().starts_with(&paths.state_root));
+        assert!(paths.jobs_dir().starts_with(&paths.state_root));
+        assert!(paths.overflow_dir().starts_with(&paths.state_root));
+        assert!(paths.evidence_dir().starts_with(&paths.state_root));
+        assert!(paths.logs_dir().starts_with(&paths.state_root));
+        assert!(paths.locks_dir().starts_with(&paths.state_root));
+
+        assert!(paths.knowledge_dir().starts_with(&paths.store_root));
+        assert!(paths.todos_path().starts_with(&paths.store_root));
+        assert!(paths.scratchpad_dir().is_dir());
+        assert!(paths.jobs_dir().is_dir());
+        assert!(paths.overflow_dir().is_dir());
+        assert!(paths.evidence_dir().is_dir());
+        assert!(paths.logs_dir().is_dir());
+        assert!(paths.locks_dir().is_dir());
+    }
+
+    #[test]
+    fn todo_lenient_recovery_and_shared_lock() {
+        let (_store_dir, _state_dir, paths) = test_paths();
+        let out = OutputArgs::default();
+        cmd_init(&paths, &out).unwrap();
+
+        // Write one valid todo and one corrupt line
+        let valid = GlobalTodo {
+            id: "todo-1".to_owned(),
+            text: "valid item".to_owned(),
+            status: TodoStatus::Open,
+            scope: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let content = format!("{}\n{{not valid json\n", serde_json::to_string(&valid).unwrap());
+        atomic_write(&paths.todos_path(), content.as_bytes()).unwrap();
+
+        // Shared lock read + lenient recovery should succeed
+        let (todos, errors) = paths
+            .with_todos_lock_shared(|| {
+                read_todos_lenient(&paths.todos_path()).map_err(|e| anyhow::anyhow!(e.message))
+            })
+            .unwrap();
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0].id, "todo-1");
+        assert_eq!(errors.len(), 1);
+
+        // `todo list` and `todo done` should not abort on corrupt line
+        cmd_todo(
+            &paths,
+            TodoAction::List {
+                all: false,
+                scope: None,
+            },
+            &out,
+        )
+        .unwrap();
+        cmd_todo(
+            &paths,
+            TodoAction::Done {
+                id: "todo-1".to_owned(),
+            },
+            &out,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn promote_frontmatter_and_file_excerpt_copy() {
+        let (_store_dir, _state_dir, paths) = test_paths();
+        let out = OutputArgs::default();
+        cmd_init(&paths, &out).unwrap();
+
+        let scratch_path = paths.scratchpad_dir().join("my-note.md");
+        atomic_write(&scratch_path, b"# My Note\n\nSome distilled insight.\n").unwrap();
+
+        // Create a >64KB evidence file
+        let ev_dir = TempDir::new().unwrap();
+        let ev_file = ev_dir.path().join("trace.log");
+        let big_data = vec![b'x'; 70_000];
+        fs::write(&ev_file, &big_data).unwrap();
+
+        cmd_promote(
+            &paths,
+            "my-note",
+            vec![format!("file:{}", ev_file.display())],
+            None,
+            false,
+            None,
+            &out,
+        )
+        .unwrap();
+
+        let mut notes = Vec::new();
+        collect_md_files(&paths.distilled_dir(), &mut notes).unwrap();
+        assert_eq!(notes.len(), 1);
+        let raw = fs::read_to_string(&notes[0]).unwrap();
+        let (fm, _) = parse_frontmatter(&raw).unwrap();
+        assert_eq!(fm.confidence, Confidence::Verified);
+        assert!(fm.authored_by.is_some());
+        assert!(fm.verified_by.is_some());
+        assert!(fm.content_sha.is_some());
+        assert_eq!(fm.evidence.len(), 1);
+        assert!(fm.evidence[0].starts_with(&format!("store:evidence/{}/trace.log", fm.id)));
+
+        let copied = paths
+            .knowledge_dir()
+            .join("evidence")
+            .join(&fm.id)
+            .join("trace.log");
+        assert!(copied.is_file());
+        assert_eq!(fs::metadata(&copied).unwrap().len(), 65_536);
+    }
 }

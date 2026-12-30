@@ -63,6 +63,8 @@ pub enum Command {
     Audit,
     /// Verify store directories, config, .stignore, and lock directory
     Doctor,
+    /// Show store status summary
+    Status,
     /// Print machine-readable CLI capability schema
     Capabilities,
     /// Generate shell completions
