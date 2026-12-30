@@ -6,7 +6,7 @@ use crate::store::StorePaths;
 use clap::CommandFactory;
 use rhizome::capabilities::{format_capabilities, from_clap};
 use rhizome::completions::generate_completions;
-use rhizome::jsonl::{atomic_write, read_jsonl_lenient};
+use rhizome::jsonl::{atomic_write, atomic_write_jsonl, read_jsonl_lenient};
 use rhizome::lock::{FileLock, LockMode};
 use rhizome::output::{Envelope, ExitCode, OutputArgs, OutputMode};
 use rhizome::ui;
@@ -19,7 +19,6 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct AppError {
     pub code: ExitCode,
-    pub err_name: &'static str,
     pub message: String,
 }
 
@@ -27,7 +26,6 @@ impl AppError {
     pub fn usage(msg: impl Into<String>) -> Self {
         Self {
             code: ExitCode::Usage,
-            err_name: "USAGE",
             message: msg.into(),
         }
     }
@@ -35,7 +33,6 @@ impl AppError {
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self {
             code: ExitCode::NotFound,
-            err_name: "NOT_FOUND",
             message: msg.into(),
         }
     }
@@ -43,7 +40,6 @@ impl AppError {
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self {
             code: ExitCode::Conflict,
-            err_name: "CONFLICT",
             message: msg.into(),
         }
     }
@@ -51,7 +47,6 @@ impl AppError {
     pub fn general(msg: impl Into<String>) -> Self {
         Self {
             code: ExitCode::General,
-            err_name: "ERROR",
             message: msg.into(),
         }
     }
@@ -80,18 +75,19 @@ pub fn render_success<T: Serialize>(
     table_text: Option<String>,
     output: &OutputArgs,
 ) -> Result<(), AppError> {
+    if output.quiet {
+        return Ok(());
+    }
     let mode = output.resolve();
     match mode {
         OutputMode::Table => {
-            if !output.quiet {
-                if let Some(text) = table_text {
-                    println!("{text}");
-                } else {
-                    let json = Envelope::success(data)
-                        .to_json()
-                        .map_err(|e| AppError::general(e.to_string()))?;
-                    println!("{json}");
-                }
+            if let Some(text) = table_text {
+                println!("{text}");
+            } else {
+                let json = Envelope::success(data)
+                    .to_json()
+                    .map_err(|e| AppError::general(e.to_string()))?;
+                println!("{json}");
             }
         }
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
@@ -107,21 +103,15 @@ pub fn render_success<T: Serialize>(
 pub fn run(command: Command, output: &OutputArgs) -> Result<(), AppError> {
     match command {
         Command::Capabilities => {
+            if output.quiet {
+                return Ok(());
+            }
             let cmd = Cli::command();
             let schema = from_clap("humus", &cmd);
             let mode = output.resolve();
-            if mode == OutputMode::Table {
-                if !output.quiet {
-                    let text = format_capabilities(&schema, mode)
-                        .map_err(|e| AppError::general(e.to_string()))?;
-                    println!("{text}");
-                }
-            } else {
-                let serialized = Envelope::success(&schema)
-                    .serialize(mode)
-                    .map_err(|e| AppError::general(e.to_string()))?;
-                println!("{serialized}");
-            }
+            let text = format_capabilities(&schema, mode)
+                .map_err(|e| AppError::general(e.to_string()))?;
+            println!("{text}");
             return Ok(());
         }
         Command::Completions { shell } => {
@@ -242,13 +232,7 @@ fn read_todos_lenient(path: &Path) -> Result<(Vec<GlobalTodo>, Vec<String>), App
 }
 
 fn write_todos(path: &Path, todos: &[GlobalTodo]) -> Result<(), AppError> {
-    let mut buf = String::new();
-    for todo in todos {
-        let line = serde_json::to_string(todo).map_err(|e| AppError::general(e.to_string()))?;
-        buf.push_str(&line);
-        buf.push('\n');
-    }
-    atomic_write(path, buf.as_bytes())?;
+    atomic_write_jsonl(path, todos)?;
     Ok(())
 }
 
@@ -259,8 +243,15 @@ fn cmd_todo(paths: &StorePaths, action: TodoAction, output: &OutputArgs) -> Resu
                 return Err(AppError::usage("todo text cannot be empty"));
             }
             let todo = paths.with_todos_lock(|| {
-                let (mut todos, _) = read_todos_lenient(&paths.todos_path())
+                let (mut todos, bad_lines) = read_todos_lenient(&paths.todos_path())
                     .map_err(|e| anyhow::anyhow!(e.message))?;
+                if !bad_lines.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "refusing to write todos.jsonl with {} corrupt line(s) ({})",
+                        bad_lines.len(),
+                        bad_lines.join("; ")
+                    ));
+                }
                 let now = now_utc_rfc3339();
                 let todo = GlobalTodo {
                     id: next_id("todo"),
@@ -318,8 +309,15 @@ fn update_todo_status(
 ) -> Result<(), AppError> {
     let mut not_found = false;
     let updated = paths.with_todos_lock(|| {
-        let (mut todos, _) =
+        let (mut todos, bad_lines) =
             read_todos_lenient(&paths.todos_path()).map_err(|e| anyhow::anyhow!(e.message))?;
+        if !bad_lines.is_empty() {
+            return Err(anyhow::anyhow!(
+                "refusing to write todos.jsonl with {} corrupt line(s) ({})",
+                bad_lines.len(),
+                bad_lines.join("; ")
+            ));
+        }
         let now = now_utc_rfc3339();
         let Some(todo) = todos.iter_mut().find(|t| t.id == id) else {
             not_found = true;
@@ -354,17 +352,22 @@ struct ScratchContent {
     content: String,
 }
 
-fn resolve_scratch_path(paths: &StorePaths, name: &str) -> PathBuf {
-    let direct = PathBuf::from(name);
-    if direct.is_absolute() || direct.exists() {
-        return direct;
+fn resolve_scratch_path(paths: &StorePaths, name: &str) -> Result<PathBuf, AppError> {
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(AppError::usage(format!(
+                "invalid scratchpad name: {name}"
+            )));
+        }
     }
     let file_name = if name.ends_with(".md") {
         name.to_owned()
     } else {
         format!("{name}.md")
     };
-    paths.scratchpad_dir().join(file_name)
+    Ok(paths.scratchpad_dir().join(file_name))
 }
 
 fn cmd_scratch(
@@ -390,14 +393,25 @@ fn cmd_scratch(
                 return Err(AppError::usage("scratchpad name cannot be empty"));
             }
             let path = paths.scratchpad_dir().join(format!("{slug}.md"));
-            if path.exists() {
-                return Err(AppError::conflict(format!(
-                    "scratchpad already exists: {}",
-                    path.display()
-                )));
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
             }
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(AppError::conflict(format!(
+                        "scratchpad already exists: {}",
+                        path.display()
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
             let body = format!("# {name}\n\n");
-            atomic_write(&path, body.as_bytes())?;
+            io::Write::write_all(&mut file, body.as_bytes())?;
             let entry = ScratchEntry {
                 name: format!("{slug}.md"),
                 path: path.display().to_string(),
@@ -429,7 +443,7 @@ fn cmd_scratch(
             render_success(&entries, Some(table), output)
         }
         ScratchAction::Show { name } => {
-            let path = resolve_scratch_path(paths, &name);
+            let path = resolve_scratch_path(paths, &name)?;
             if !path.exists() {
                 return Err(AppError::not_found(format!(
                     "scratchpad not found: {}",
@@ -486,7 +500,13 @@ fn cmd_promote(
         ));
     }
 
-    let scratch_path = resolve_scratch_path(paths, scratch);
+    let _promote_lock = FileLock::acquire(
+        &paths.locks_dir().join("promote.lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )
+    .map_err(|e| AppError::general(e.to_string()))?;
+    let scratch_path = resolve_scratch_path(paths, scratch)?;
     if !scratch_path.exists() {
         return Err(AppError::not_found(format!(
             "scratchpad not found: {}",
@@ -518,7 +538,7 @@ fn cmd_promote(
     let content_sha = fnv1a_64_hex(body.as_bytes());
 
     let mut rewritten_evidence = Vec::with_capacity(evidence.len());
-    for ev in evidence {
+    for (idx, ev) in evidence.into_iter().enumerate() {
         if let Some(raw_path) = ev.strip_prefix("file:") {
             let src = PathBuf::from(raw_path);
             if !src.is_file() {
@@ -531,19 +551,26 @@ fn cmd_promote(
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "excerpt.txt".to_owned());
+            let dest_name = format!("{idx:02}-{file_name}");
             let raw_bytes = fs::read(&src)?;
             let excerpt = if raw_bytes.len() > 65_536 {
-                &raw_bytes[..65_536]
+                let mut truncated = raw_bytes[..65_536].to_vec();
+                let notice = format!(
+                    "\n\n[truncated: original size {} bytes, kept 65536 bytes]\n",
+                    raw_bytes.len()
+                );
+                truncated.extend_from_slice(notice.as_bytes());
+                truncated
             } else {
-                &raw_bytes[..]
+                raw_bytes
             };
             let dest_ev = paths
                 .knowledge_dir()
                 .join("evidence")
                 .join(&id)
-                .join(&file_name);
-            atomic_write(&dest_ev, excerpt)?;
-            rewritten_evidence.push(format!("store:evidence/{id}/{file_name}"));
+                .join(&dest_name);
+            atomic_write(&dest_ev, &excerpt)?;
+            rewritten_evidence.push(format!("store:evidence/{id}/{dest_name}"));
         } else {
             rewritten_evidence.push(ev);
         }
@@ -571,6 +598,12 @@ fn cmd_promote(
     fm.push_str(&body);
 
     let dest = paths.distilled_dir().join(format!("{id}.md"));
+    if dest.exists() {
+        return Err(AppError::conflict(format!(
+            "note already exists: {}",
+            dest.display()
+        )));
+    }
     atomic_write(&dest, fm.as_bytes())?;
 
     #[cfg(unix)]
@@ -616,12 +649,19 @@ fn unquote_yaml(s: &str) -> String {
 }
 
 fn parse_frontmatter(content: &str) -> Result<(NoteFrontmatter, String), String> {
-    let rest = content
+    let normalized = content.replace("\r\n", "\n");
+    let rest = normalized
         .strip_prefix("---\n")
         .ok_or_else(|| "missing opening YAML frontmatter '---'".to_owned())?;
-    let (yaml, body) = rest
-        .split_once("\n---\n")
-        .ok_or_else(|| "missing closing YAML frontmatter '---'".to_owned())?;
+    let (yaml, body) = if let Some((y, b)) = rest.split_once("\n---\n") {
+        (y, b)
+    } else if let Some(y) = rest.strip_suffix("\n---") {
+        (y, "")
+    } else if rest == "---" {
+        ("", "")
+    } else {
+        return Err("missing closing YAML frontmatter '---'".to_owned());
+    };
 
     let mut id = None;
     let mut title = None;
@@ -660,8 +700,13 @@ fn parse_frontmatter(content: &str) -> Result<(NoteFrontmatter, String), String>
                 };
             }
             "evidence" => {
-                if val == "[]" {
-                    evidence.clear();
+                if val.starts_with('[') && val.ends_with(']') {
+                    let inner = &val[1..val.len() - 1];
+                    evidence = inner
+                        .split(',')
+                        .map(|s| unquote_yaml(s.trim()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
                 } else {
                     in_evidence = true;
                 }
@@ -700,6 +745,11 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && name.contains(".sync-conflict-")
+        {
+            continue;
+        }
         if path.is_dir() {
             collect_md_files(&path, out)?;
         } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
@@ -873,11 +923,17 @@ fn cmd_validate(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError>
     collect_md_files(&paths.knowledge_dir(), &mut files)?;
     for path in &files {
         match fs::read_to_string(path) {
-            Ok(content) => {
-                if let Err(e) = parse_frontmatter(&content) {
-                    errors.push(format!("{}: {e}", path.display()));
+            Ok(content) => match parse_frontmatter(&content) {
+                Ok((fm, _)) => {
+                    if fm.confidence == Confidence::Verified && fm.evidence.is_empty() {
+                        errors.push(format!(
+                            "{}: verified note has empty evidence",
+                            path.display()
+                        ));
+                    }
                 }
-            }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            },
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
@@ -893,17 +949,22 @@ fn cmd_validate(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError>
         }
     };
 
-    if !conflict_strs.is_empty() {
-        return Err(AppError::conflict(format!(
-            "sync-conflict files found: {}",
-            conflict_strs.join(", ")
-        )));
-    }
-    if !errors.is_empty() {
-        return Err(AppError::general(format!(
-            "validation failed: {}",
-            errors.join("; ")
-        )));
+    if !conflict_strs.is_empty() || !errors.is_empty() {
+        let mut parts = Vec::new();
+        if !conflict_strs.is_empty() {
+            parts.push(format!(
+                "sync-conflict files found: {}",
+                conflict_strs.join(", ")
+            ));
+        }
+        if !errors.is_empty() {
+            parts.push(format!("validation failed: {}", errors.join("; ")));
+        }
+        let msg = parts.join("; ");
+        if !conflict_strs.is_empty() {
+            return Err(AppError::conflict(msg));
+        }
+        return Err(AppError::general(msg));
     }
 
     let res = ValidateResult {
@@ -1038,10 +1099,11 @@ fn cmd_doctor(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
 
     if paths.locks_dir().is_dir() {
         let probe_path = paths.locks_dir().join("doctor.probe");
-        if let Err(e) = FileLock::acquire(&probe_path, LockMode::Exclusive, Duration::from_millis(0))
-        {
-            issues.push(format!("lock probe failed: {e}"));
+        match FileLock::acquire(&probe_path, LockMode::Exclusive, Duration::from_millis(0)) {
+            Ok(lock) => drop(lock),
+            Err(e) => issues.push(format!("lock probe failed: {e}")),
         }
+        let _ = fs::remove_file(&probe_path);
     }
 
     if let Ok((_, bad_lines)) = read_todos_lenient(&paths.todos_path()) {
@@ -1060,14 +1122,9 @@ fn cmd_doctor(paths: &StorePaths, output: &OutputArgs) -> Result<(), AppError> {
     };
 
     if !healthy {
-        let mut msgs = Vec::new();
-        if !missing.is_empty() {
-            msgs.push(format!("missing paths: {}", missing.join(", ")));
-        }
-        if !issues.is_empty() {
-            msgs.push(format!("issues: {}", issues.join("; ")));
-        }
-        return Err(AppError::general(format!("doctor failed: {}", msgs.join("; "))));
+        let diag = serde_json::to_string(&res)
+            .unwrap_or_else(|_| format!("missing={:?}, issues={:?}", missing, issues));
+        return Err(AppError::general(format!("doctor failed: {diag}")));
     }
 
     let rows = vec![
@@ -1228,7 +1285,7 @@ mod tests {
         assert_eq!(todos[0].id, "todo-1");
         assert_eq!(errors.len(), 1);
 
-        // `todo list` and `todo done` should not abort on corrupt line
+        // `todo list` should not abort on corrupt line, while `todo done` refuses to overwrite
         cmd_todo(
             &paths,
             TodoAction::List {
@@ -1238,14 +1295,14 @@ mod tests {
             &out,
         )
         .unwrap();
-        cmd_todo(
+        assert!(cmd_todo(
             &paths,
             TodoAction::Done {
                 id: "todo-1".to_owned(),
             },
             &out,
         )
-        .unwrap();
+        .is_err());
     }
 
     #[test]
@@ -1284,14 +1341,16 @@ mod tests {
         assert!(fm.verified_by.is_some());
         assert!(fm.content_sha.is_some());
         assert_eq!(fm.evidence.len(), 1);
-        assert!(fm.evidence[0].starts_with(&format!("store:evidence/{}/trace.log", fm.id)));
+        assert!(fm.evidence[0].starts_with(&format!("store:evidence/{}/00-trace.log", fm.id)));
 
         let copied = paths
             .knowledge_dir()
             .join("evidence")
             .join(&fm.id)
-            .join("trace.log");
+            .join("00-trace.log");
         assert!(copied.is_file());
-        assert_eq!(fs::metadata(&copied).unwrap().len(), 65_536);
+        let copied_bytes = fs::read(&copied).unwrap();
+        assert!(copied_bytes.len() > 65_536);
+        assert!(String::from_utf8_lossy(&copied_bytes[65_536..]).contains("[truncated:"));
     }
 }

@@ -223,3 +223,152 @@ fn capabilities_outputs_schema() {
     let stdout = String::from_utf8_lossy(&table.stdout);
     assert!(stdout.contains("humus"));
 }
+
+#[test]
+fn clap_parse_errors_and_quiet_json() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let state = tmp.path().join("state");
+
+    for args in [
+        &["--format", "json", "nonexistent-subcmd"][..],
+        &["--robot", "nonexistent-subcmd"][..],
+    ] {
+        let out = run_humus(&store, &state, args);
+        assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(2));
+        let v = parse_json(&out);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "usage");
+    }
+
+    assert!(run_humus(&store, &state, &["init"]).status.success());
+    let q_status = run_humus(&store, &state, &["--format", "json", "--quiet", "status"]);
+    assert!(q_status.status.success());
+    assert!(q_status.stdout.is_empty());
+
+    let q_cap = run_humus(
+        &store,
+        &state,
+        &["--format", "json", "--quiet", "capabilities"],
+    );
+    assert!(q_cap.status.success());
+    assert!(q_cap.stdout.is_empty());
+}
+
+#[test]
+fn corrupt_todos_refuses_mutating_writes() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let state = tmp.path().join("state");
+    assert!(run_humus(&store, &state, &["init"]).status.success());
+
+    let todos_path = store.join("state/todos.jsonl");
+    let corrupt_content = "{\"id\":\"todo-1\",\"text\":\"ok\",\"status\":\"open\",\"scope\":null,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n{bad json\n";
+    fs::write(&todos_path, corrupt_content).unwrap();
+
+    let add_out = run_humus(&store, &state, &["--format", "json", "todo", "add", "new"]);
+    assert!(!add_out.status.success());
+    let done_out = run_humus(
+        &store,
+        &state,
+        &["--format", "json", "todo", "done", "todo-1"],
+    );
+    assert!(!done_out.status.success());
+
+    assert_eq!(fs::read_to_string(&todos_path).unwrap(), corrupt_content);
+}
+
+#[test]
+fn scratch_show_rejects_traversal_and_duplicate_evidence_disambiguated() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let state = tmp.path().join("state");
+    assert!(run_humus(&store, &state, &["init"]).status.success());
+
+    let trav = run_humus(
+        &store,
+        &state,
+        &["--format", "json", "scratch", "show", "../../etc/hosts"],
+    );
+    assert!(!trav.status.success());
+
+    assert!(run_humus(&store, &state, &["scratch", "new", "dup-ev"]).status.success());
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("log.txt"), "first").unwrap();
+    fs::write(d2.join("log.txt"), "second").unwrap();
+
+    let ev1 = format!("file:{}", d1.join("log.txt").display());
+    let ev2 = format!("file:{}", d2.join("log.txt").display());
+    let prom = run_humus(
+        &store,
+        &state,
+        &[
+            "--format",
+            "json",
+            "promote",
+            "dup-ev",
+            "--evidence",
+            &ev1,
+            "--evidence",
+            &ev2,
+        ],
+    );
+    assert!(prom.status.success());
+    let pv = parse_json(&prom);
+    let evs = pv["data"]["evidence"].as_array().unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_ne!(evs[0], evs[1]);
+}
+
+#[test]
+fn validate_rejects_empty_evidence_and_skips_sync_conflict_in_search_status() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let state = tmp.path().join("state");
+    assert!(run_humus(&store, &state, &["init"]).status.success());
+
+    // Verified note with empty evidence: []
+    let note_path = store.join("knowledge/distilled/note-empty-ev.md");
+    fs::write(
+        &note_path,
+        "---\r\nid: note-empty-ev\r\ntitle: \"Empty\"\r\nconfidence: verified\r\nevidence: []\r\ncreated_at: 2026-01-01T00:00:00Z\r\n---\r\n\r\nBody\r\n",
+    )
+    .unwrap();
+    let val = run_humus(&store, &state, &["--format", "json", "validate"]);
+    assert!(!val.status.success());
+    fs::remove_file(&note_path).unwrap();
+
+    // Sync conflict skipped in search & status
+    fs::write(
+        store.join("knowledge/distilled/note.sync-conflict-20260101.md"),
+        "---\nid: c1\ntitle: \"Conflict\"\nconfidence: verified\nevidence: [a]\ncreated_at: 2026-01-01T00:00:00Z\n---\n\nuniquekeyword\n",
+    )
+    .unwrap();
+    let search = run_humus(&store, &state, &["--format", "json", "search", "uniquekeyword"]);
+    assert!(search.status.success());
+    assert_eq!(parse_json(&search)["data"].as_array().unwrap().len(), 0);
+
+    let status = run_humus(&store, &state, &["--format", "json", "status"]);
+    assert!(status.status.success());
+    assert_eq!(parse_json(&status)["data"]["notes_verified"], 0);
+    assert_eq!(parse_json(&status)["data"]["sync_conflicts"], 1);
+}
+
+#[test]
+fn capabilities_includes_nested_todo_and_scratch_subcommands() {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let state = tmp.path().join("state");
+    let cap = run_humus(&store, &state, &["--format", "json", "capabilities"]);
+    assert!(cap.status.success());
+    let v = parse_json(&cap);
+    let cmds = v["data"]["commands"].as_array().unwrap();
+    let todo = cmds.iter().find(|c| c["name"] == "todo");
+    assert!(todo.is_some());
+    let scratch = cmds.iter().find(|c| c["name"] == "scratch");
+    assert!(scratch.is_some());
+}
